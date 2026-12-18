@@ -205,3 +205,102 @@ ggplot(pca_p, aes(PC1, PC2, colour = treatment, shape = donor)) +
   labs(title = "PCA, provided data only (16 samples), corrected labels",
        x = paste0("PC1: ", pv_p[1], "% variance"), y = paste0("PC2: ", pv_p[2], "% variance"))
 ```
+
+# 2. Differential expression: dexamethasone vs control
+
+```{r deseq2, message=FALSE}
+coldata_dex <- coldata[coldata$method == "provided" & coldata$treatment %in% c("control", "dex"), ]
+coldata_dex$treatment <- droplevels(coldata_dex$treatment)
+
+dds <- DESeqDataSetFromMatrix(countData = counts_prov[, rownames(coldata_dex)],
+                              colData = coldata_dex, design = ~ treatment)
+
+keep <- rowSums(counts(dds) >= 10) >= 4     # >= 10 reads in at least 4 samples (one group)
+dds <- dds[keep, ]
+nrow(dds)
+
+dds$treatment <- relevel(dds$treatment, ref = "control")
+dds <- DESeq(dds)
+resultsNames(dds)
+
+res <- results(dds, name = "treatment_dex_vs_control", alpha = 0.05)
+summary(res)
+
+res_shr <- lfcShrink(dds, coef = "treatment_dex_vs_control", type = "apeglm")
+```
+
+```{r deg-table}
+res_dt <- as.data.table(res_shr, keep.rownames = "ENTREZID")
+res_dt[, stat := res$stat]                    # unshrunk Wald statistic, needed later for GSEA
+
+symbols <- as.data.table(AnnotationDbi::select(org.Hs.eg.db, keys = res_dt$ENTREZID,
+                                               keytype = "ENTREZID", columns = "SYMBOL"))
+res_dt <- merge(res_dt, symbols, by = "ENTREZID")
+
+res_dt[, DEG := "not significant"]
+res_dt[padj < 0.05 & log2FoldChange >  1, DEG := "up"]
+res_dt[padj < 0.05 & log2FoldChange < -1, DEG := "down"]
+table(res_dt$DEG)
+
+setorder(res_dt, padj)
+head(res_dt[DEG != "not significant", .(SYMBOL, baseMean, log2FoldChange, padj)], 20)
+
+fwrite(res_dt, "results/deseq2_dex_vs_control.tsv", sep = "\t")
+```
+
+```{r lfc-distribution}
+ggplot(res_dt, aes(log2FoldChange)) +
+  geom_histogram(bins = 100) +
+  geom_vline(xintercept = c(-1, 1), colour = "red", linetype = "dashed") +
+  theme_bw() +
+  labs(title = "Distribution of shrunken log2 fold changes (dex vs control)",
+       x = "log2 fold change (apeglm)", y = "Number of genes")
+```
+```{r top-genes}
+res_dt[DEG == "up"][order(-log2FoldChange)][1:10, .(SYMBOL, log2FoldChange, padj)]
+res_dt[DEG == "down"][order(log2FoldChange)][1:10, .(SYMBOL, log2FoldChange, padj)]
+```
+
+```{r volcano, fig.width=9, fig.height=8, message=FALSE}
+p_load(EnhancedVolcano)
+genes_sel <- c("CRISPLD2", "DUSP1", "ZBTB16")
+vol <- res_dt[!is.na(padj)]
+
+EnhancedVolcano(vol, lab = vol$SYMBOL, x = "log2FoldChange", y = "padj",
+                pCutoff = 0.05, FCcutoff = 1,
+                selectLab = c(genes_sel, vol[DEG != "not significant"][order(padj)][1:15, SYMBOL]),
+                drawConnectors = TRUE,
+                title = "Dexamethasone vs control",
+                subtitle = "apeglm-shrunken log2FC; cutoffs padj < 0.05, |log2FC| > 1",
+                ylab = bquote(~-Log[10] ~ "adjusted p"))
+```
+
+```{r deg-heatmap, fig.width=8, fig.height=10}
+vsd_dex <- vst(dds, blind = FALSE)
+top50 <- res_dt[DEG != "not significant"][order(padj)][1:50]
+m <- assay(vsd_dex)[top50$ENTREZID, ]
+rownames(m) <- top50$SYMBOL
+
+pheatmap(m, scale = "row",
+         annotation_col = as.data.frame(colData(dds)[, c("treatment", "donor")]),
+         main = "Top 50 DEGs by adjusted p-value (VST, row z-scores)")
+```
+
+```{r gene-boxplots}
+sel <- res_dt[SYMBOL %in% genes_sel]
+gene_counts <- rbindlist(lapply(seq_len(nrow(sel)), function(i) {
+  d <- as.data.table(plotCounts(dds, gene = sel$ENTREZID[i], intgroup = c("treatment", "donor"),
+                                returnData = TRUE))
+  d[, gene := sel$SYMBOL[i]]
+}))
+
+ggplot(gene_counts, aes(treatment, count)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_point(aes(colour = donor), size = 3) +
+  geom_line(aes(group = donor, colour = donor), alpha = 0.5) +
+  scale_y_log10() +
+  facet_wrap(~ gene, scales = "free_y") +
+  theme_bw() +
+  labs(title = "Normalized counts of selected dex-responsive genes",
+       x = "Treatment", y = "Normalized count (log10 scale)", colour = "Donor")
+```
