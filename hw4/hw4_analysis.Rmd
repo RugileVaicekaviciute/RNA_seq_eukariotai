@@ -1,0 +1,142 @@
+---
+title: "Homework IV: differential expression and functional analysis"
+author: "Rugilė Vaicekavičiūtė"
+output:
+  html_document:
+    toc: true
+---
+
+```{r setup, message=FALSE}
+library(pacman)
+p_load(data.table, ggplot2, pheatmap, DESeq2, tximport, org.Hs.eg.db)
+```
+
+# 1. Data integration
+
+```{r load-provided}
+sampleinfo <- fread("metadata.tsv")
+
+provided <- fread("data/DEG_data_lung_V2.tsv")
+counts_prov <- as.matrix(provided[, -1])
+rownames(counts_prov) <- as.character(provided$geneID)
+dim(counts_prov)
+```
+
+```{r load-featurecounts}
+fc <- fread("../results/featurecounts/counts.txt", skip = "Geneid")
+counts_fc <- as.matrix(fc[, 7:ncol(fc)])                 # 1-6: Geneid, Chr, Start, End, Strand, Length
+rownames(counts_fc) <- sub("\\..*", "", fc$Geneid)       # ENSG...12 -> ENSG...
+colnames(counts_fc) <- sub(".*(SRR[0-9]+).*", "\\1_featureCounts", colnames(counts_fc))
+counts_fc <- rowsum(counts_fc, rownames(counts_fc))      # merges chrX/chrY PAR duplicates
+dim(counts_fc)
+```
+
+```{r load-kallisto}
+own <- c("SRR1039512", "SRR1039518", "SRR1039520", "SRR1039521")
+kal_files <- file.path("../results/kallisto", own, "abundance.tsv")
+names(kal_files) <- paste0(own, "_kallisto")
+
+tx_ids  <- fread(kal_files[1])$target_id
+tx2gene <- data.table(TXNAME = tx_ids,
+                      GENEID = sub("\\..*", "", tstrsplit(tx_ids, "|", fixed = TRUE)[[2]]))
+
+txi <- tximport(kal_files, type = "kallisto", tx2gene = tx2gene,
+                countsFromAbundance = "lengthScaledTPM", dropInfReps = TRUE)
+counts_kal <- round(txi$counts)
+dim(counts_kal)
+```
+
+```{r ensembl-to-entrez}
+to_entrez <- function(m) {
+  map <- as.data.table(AnnotationDbi::select(org.Hs.eg.db, keys = rownames(m),
+                                             keytype = "ENSEMBL", columns = "ENTREZID"))
+  map <- map[!is.na(ENTREZID)]
+  map <- map[!(ENSEMBL %in% map[duplicated(ENSEMBL), ENSEMBL])]  # drop 1 Ensembl -> many Entrez
+  rowsum(m[map$ENSEMBL, , drop = FALSE], map$ENTREZID)            # many Ensembl -> 1 Entrez: sum
+}
+
+counts_fc_e  <- to_entrez(counts_fc)
+counts_kal_e <- to_entrez(counts_kal)
+c(fc_before = nrow(counts_fc), fc_after = nrow(counts_fc_e),
+  kal_before = nrow(counts_kal), kal_after = nrow(counts_kal_e))
+```
+
+```{r merge}
+common <- Reduce(intersect, list(rownames(counts_prov), rownames(counts_fc_e), rownames(counts_kal_e)))
+length(common)
+
+counts_all <- cbind(counts_prov[common, ], counts_fc_e[common, ], counts_kal_e[common, ])
+
+summary(sampleinfo$sample %in% colnames(counts_all))
+counts_all <- counts_all[, sampleinfo$sample]
+all(sampleinfo$sample == colnames(counts_all))
+
+fwrite(as.data.table(counts_fc_e,  keep.rownames = "ENTREZID"), "data/featureCounts_genes.tsv", sep = "\t")
+fwrite(as.data.table(counts_kal_e, keep.rownames = "ENTREZID"), "data/kallisto_genes.tsv", sep = "\t")
+```
+## 1.1 Agreement between quantification methods
+
+```{r lost-reads}
+# Share of each provided sample's reads in genes kept after merging
+round(colSums(counts_prov[common, ]) / colSums(counts_prov), 3)
+```
+
+```{r library-size}
+LibrarySize <- data.table(sample = colnames(counts_all), librarySize = colSums(counts_all))
+LibrarySize <- merge(LibrarySize, sampleinfo, by = "sample")
+
+ggplot(LibrarySize, aes(gsm, librarySize / 1e6, fill = method)) +
+  geom_col(position = position_dodge(preserve = "single")) +
+  theme_bw() + theme(axis.text.x = element_text(angle = 90)) +
+  labs(title = "Library size (genes common to all sources)",
+       x = "Sample", y = "Counted reads, millions", fill = "Quantification")
+```
+
+```{r expressed-genes}
+Expressed <- data.table(sample = colnames(counts_all),
+                        expressed = colSums(counts_all >= 10))
+Expressed <- merge(Expressed, sampleinfo, by = "sample")
+
+ggplot(Expressed, aes(gsm, expressed, fill = method)) +
+  geom_col(position = position_dodge(preserve = "single")) +
+  theme_bw() + theme(axis.text.x = element_text(angle = 90)) +
+  labs(title = "Expressed genes (count >= 10)",
+       x = "Sample", y = "Number of genes", fill = "Quantification")
+```
+
+```{r method-agreement}
+own_gsm <- c("GSM1275866", "GSM1275872", "GSM1275874", "GSM1275875")
+
+agreement <- rbindlist(lapply(own_gsm, function(g) {
+  s <- sampleinfo[gsm == g]
+  m <- counts_all[, s$sample]
+  colnames(m) <- s$method
+  top <- lapply(colnames(m), function(x) names(sort(m[, x], decreasing = TRUE))[1:100])
+  names(top) <- colnames(m)
+  lm <- log2(m + 1)
+  data.table(gsm = g,
+             cor_prov_fc   = cor(lm[, "provided"], lm[, "featureCounts"], method = "spearman"),
+             cor_prov_kal  = cor(lm[, "provided"], lm[, "kallisto"],      method = "spearman"),
+             cor_fc_kal    = cor(lm[, "featureCounts"], lm[, "kallisto"], method = "spearman"),
+             top100_prov_fc  = length(intersect(top$provided, top$featureCounts)),
+             top100_prov_kal = length(intersect(top$provided, top$kallisto)),
+             top100_fc_kal   = length(intersect(top$featureCounts, top$kallisto)))
+}))
+agreement
+```
+
+```{r scatter}
+g <- "GSM1275866"
+s <- sampleinfo[gsm == g]
+m <- log2(counts_all[, s$sample] + 1)
+colnames(m) <- s$method
+sc <- rbind(data.table(provided = m[, "provided"], own = m[, "featureCounts"], method = "featureCounts"),
+            data.table(provided = m[, "provided"], own = m[, "kallisto"],      method = "kallisto"))
+
+ggplot(sc, aes(provided, own)) +
+  geom_point(alpha = 0.2, size = 0.5) +
+  geom_abline(colour = "red") +
+  facet_wrap(~ method) + theme_bw() +
+  labs(title = paste("Per-gene counts:", g, "(SRR1039512)"),
+       x = "Provided, log2(count + 1)", y = "Own quantification, log2(count + 1)")
+```
