@@ -16,3 +16,4 @@ slurm-*.out
 .snakemake/
 log.txt
 igv/
+hw4/data/kallisto/
