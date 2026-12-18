@@ -140,3 +140,68 @@ ggplot(sc, aes(provided, own)) +
   labs(title = paste("Per-gene counts:", g, "(SRR1039512)"),
        x = "Provided, log2(count + 1)", y = "Own quantification, log2(count + 1)")
 ```
+
+## 1.2 Normalization and exploratory analysis
+
+```{r vst, message=FALSE}
+coldata <- as.data.frame(sampleinfo)
+rownames(coldata) <- coldata$sample
+coldata$treatment <- factor(coldata$treatment, levels = c("control", "dex", "alb", "alb_dex"))
+coldata$geo_treatment <- factor(coldata$geo_treatment, levels = c("control", "dex", "alb", "alb_dex"))
+storage.mode(counts_all) <- "integer"
+dds_all <- DESeqDataSetFromMatrix(countData = counts_all, colData = coldata, design = ~ 1)
+vsd_all <- vst(dds_all, blind = TRUE)
+```
+
+```{r cor-heatmap, fig.width=10, fig.height=8}
+vsd_cor <- cor(assay(vsd_all))
+annot <- coldata[, c("method", "treatment", "donor")]
+
+pheatmap(vsd_cor, annotation_col = annot,
+         main = "Sample-to-sample Pearson correlation (VST, all 24 profiles)")
+```
+
+```{r pca-all}
+pca <- plotPCA(vsd_all, intgroup = c("method", "treatment", "donor"), returnData = TRUE)
+pv  <- round(100 * attr(pca, "percentVar"), 1)
+
+ggplot(pca, aes(PC1, PC2, colour = treatment, shape = method)) +
+  geom_point(size = 3) + theme_bw() +
+  labs(title = "PCA, all 24 profiles (top 500 variable genes, VST)",
+       x = paste0("PC1: ", pv[1], "% variance"), y = paste0("PC2: ", pv[2], "% variance"))
+
+ggplot(pca, aes(PC1, PC2, colour = donor, shape = method)) +
+  geom_point(size = 3) + theme_bw() +
+  labs(title = "PCA, all 24 profiles, coloured by donor",
+       x = paste0("PC1: ", pv[1], "% variance"), y = paste0("PC2: ", pv[2], "% variance"))
+```
+
+```{r pca-provided}
+coldata_prov <- coldata[coldata$method == "provided", ]
+dds_prov <- DESeqDataSetFromMatrix(countData = counts_prov[, rownames(coldata_prov)],
+                                   colData = coldata_prov, design = ~ 1)
+vsd_prov <- vst(dds_prov, blind = TRUE)
+
+pca_p <- plotPCA(vsd_prov, intgroup = c("geo_treatment", "treatment", "donor"), returnData = TRUE)
+pv_p  <- round(100 * attr(pca_p, "percentVar"), 1)
+
+ggplot(pca_p, aes(PC1, PC2, colour = geo_treatment, shape = donor)) +
+  geom_point(size = 3) + theme_bw() +
+  labs(title = "PCA, provided data only (16 samples), GEO labels",
+       x = paste0("PC1: ", pv_p[1], "% variance"), y = paste0("PC2: ", pv_p[2], "% variance"))
+```
+```{r dex-markers, fig.width=9}
+markers <- c(FKBP5 = "2289", TSC22D3 = "1831", PER1 = "5187", KLF15 = "28999", ZBTB16 = "7704")
+m <- assay(vsd_prov)[markers, ]
+rownames(m) <- names(markers)
+pheatmap(m, annotation_col = coldata_prov[, c("geo_treatment", "donor")],
+         cluster_rows = FALSE, scale = "row",
+         main = "Glucocorticoid-responsive genes (VST, GEO labels)")
+```
+
+```{r pca-corrected}
+ggplot(pca_p, aes(PC1, PC2, colour = treatment, shape = donor)) +
+  geom_point(size = 3) + theme_bw() +
+  labs(title = "PCA, provided data only (16 samples), corrected labels",
+       x = paste0("PC1: ", pv_p[1], "% variance"), y = paste0("PC2: ", pv_p[2], "% variance"))
+```
