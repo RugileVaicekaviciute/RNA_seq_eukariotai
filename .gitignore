@@ -17,3 +17,4 @@ slurm-*.out
 log.txt
 igv/
 hw4/data/kallisto/
+hw4/data/DEG_data_lung_V2.tsv
